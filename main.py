@@ -6,8 +6,9 @@ writes a ranked shortlist of at most 10 game ids to /output/<id>.out as
 
 Method (offline, deterministic, no network):
   * Estimate each eligible game's recent daily-visit level and its sustained
-    log-growth rate with a Theil-Sen slope over log1p(daily visits), which is
-    robust to one noisy day.
+    log-growth rate with Theil-Sen slopes over log1p(daily visits) since
+    release (full window, recent 7 days, and last 3 days), which are robust
+    to one noisy day. Short series shrink toward the platform drift.
   * Detect one-day spikes: a day that jumps several times above the median
     of the four days before it. A spiked game is projected from its
     pre-spike baseline plus a small decaying tail, not from the spike.
@@ -15,11 +16,13 @@ Method (offline, deterministic, no network):
     rises with the game's staying power (its favorites-per-visit share and
     average session length, as percentiles inside the snapshot) and with
     the platform drift measured from established games, then settles to
-    that drift. Older games get a shorter persistence window.
-  * Score = projected 30-day visits / visits still needed to reach 100,000.
-    Picks are the highest scores above a confidence threshold; the
-    threshold drops when many strong candidates show a viral week, and in a
-    weak week nothing clears it, so the answer is an empty list.
+    that drift. Older games get a shorter persistence window; very young
+    games use a staying-power prior instead of a noisy slope.
+  * Score = projected 30-day visits / visits still needed to reach 100,000,
+    converted to a breakout probability. The shortlist length is chosen to
+    maximize the expected ranking score: in a viral week that means ten
+    picks, in a quiet week a few, and in a week where nothing is breaking
+    out the best list is empty.
 """
 
 import json
@@ -30,37 +33,40 @@ import sys
 
 # Model parameters, fitted on the kit's 12 practice snapshots.
 PARAMS = {
-    "w_fav": 0.6,        # weight of favorites percentile in staying power
-    "jump_s": 5.0,       # spike jump ratio over the prior-4-day median
-    "tail_f": 1.5,       # decaying-tail credit per excess visit on the last day
-    "young_lvl": 0.6,    # level weight on the last day for games aged <= 3 days
-    "gp0": 0.0,          # young-game prior growth: base
-    "gp1": 0.16,         # young-game prior growth: per unit of staying power
-    "gp2": 0.5,          # young-game prior growth: per unit of platform drift
-    "gy_slope": 0.3,     # young-game prior growth: weight on observed slope
-    "w_rec": 0.5,        # weight of the recent-7-day slope vs the full slope
-    "w_pred": 0.5,       # level weight on the trend prediction vs median of last 3
-    "shrink_k": 2.0,     # shrink growth toward platform drift for short series
-    "g_cap": 0.30,       # cap on daily log-growth
-    "resid_pen": 0.1,    # growth penalty per unit of trend residual above 0.30
-    "t0": 3.0,           # growth persistence days: base
-    "t1": 12.0,          # growth persistence days: per unit of staying power
-    "t_age": 0.0,        # growth persistence days: youth bonus scale
-    "t_drift": 100.0,    # growth persistence days: per unit of platform drift
-    "age0": 45.0,        # age after which persistence decays
-    "age_tau": 40.0,     # persistence decay scale in days of age
-    "drift_w": 1.0,      # post-growth daily drift weight
-    "dec": 0.01,         # post-growth decay for low staying power
-    "theta": 0.85,       # pick threshold on the projection ratio
-    "theta_drift": 0.3,  # threshold easing per unit of 30-day platform drift
-    "fill_n": 8,         # strong candidates that mark a viral week
-    "theta_fill": 0.45,  # pick threshold in a viral week
+    "w_fav": 0.355,      # weight of favorites percentile in staying power
+    "jump_s": 5.694,     # spike jump ratio over the prior-4-day median
+    "tail_f": 0.409,     # decaying-tail credit per excess visit on the last day
+    "young_lvl": 0.729,  # level weight on the last day for games aged <= 3 days
+    "gp0": -0.054,       # young-game prior growth: base
+    "gp1": 0.07,         # young-game prior growth: per unit of staying power
+    "gp2": -0.151,       # young-game prior growth: per unit of platform drift
+    "gy_slope": -0.036,  # young-game prior growth: weight on observed slope
+    "w_rec": 0.141,      # weight of the recent-7-day slope
+    "w3": -0.052,        # weight of the last-3-day slope
+    "w_pred": 1.044,     # level weight on the trend prediction vs median of last 3
+    "shrink_k": 4.103,   # shrink growth toward platform drift for short series
+    "g_cap": 0.277,      # cap on daily log-growth
+    "resid_pen": 0.093,  # growth penalty per unit of trend residual above 0.30
+    "t0": 0.013,         # growth persistence days: base
+    "t1": 23.083,        # growth persistence days: per unit of staying power
+    "t_age": -4.149,     # growth persistence days: youth term scale
+    "t_drift": 215.7,    # growth persistence days: per unit of platform drift
+    "age0": 30.753,      # age after which persistence decays
+    "age_tau": 65.164,   # persistence decay scale in days of age
+    "drift_w": 1.956,    # post-growth daily drift weight
+    "dec": 0.015,        # post-growth decay for low staying power
+    "sel_a": 1.6222,     # probability calibration: slope on log ratio
+    "sel_b": 0.1024,     # probability calibration: intercept
+    "sel_c": 1.8508,     # probability calibration: per unit of 30-day drift
+    "sel_floor": 0.3965, # minimum breakout probability for the last pick
 }
 
 ELIGIBLE_VISITS = 25000
 TARGET_VISITS = 100000
 HORIZON_DAYS = 30
 MAX_PICKS = 10
+RANK_WEIGHTS = [1.0 / math.log2(i + 2) for i in range(MAX_PICKS)]
+WEIGHT_SUMS = [sum(RANK_WEIGHTS[:i]) for i in range(MAX_PICKS + 1)]
 
 
 def median(values):
@@ -113,6 +119,7 @@ def game_features(game, favr_sorted, sess_sorted):
     ys = [math.log1p(x) for x in active]
     slope_all = theil_sen_slope(ys)
     slope_recent = theil_sen_slope(ys[-7:]) if len(ys) >= 3 else slope_all
+    slope_3 = theil_sen_slope(ys[-3:]) if len(ys) >= 2 else 0.0
     intercept = median([y - slope_all * i for i, y in enumerate(ys)]) if ys else 0.0
     predicted = math.expm1(intercept + slope_all * len(ys))
     residual = 0.0
@@ -142,6 +149,7 @@ def game_features(game, favr_sorted, sess_sorted):
         "n": len(active),
         "slope_all": slope_all,
         "slope_recent": slope_recent,
+        "slope_3": slope_3,
         "slope_pre": slope_pre,
         "predicted": max(predicted, 0.0),
         "median3": median(active[-3:]),
@@ -174,7 +182,11 @@ def projection_ratio(f, drift, p):
             + p["gy_slope"] * max(-0.3, min(0.3, f["slope_all"]))
         )
     else:
-        growth = p["w_rec"] * f["slope_recent"] + (1 - p["w_rec"]) * f["slope_all"]
+        growth = (
+            p["w_rec"] * f["slope_recent"]
+            + p["w3"] * f["slope_3"]
+            + (1 - p["w_rec"] - p["w3"]) * f["slope_all"]
+        )
         level = math.expm1(
             p["w_pred"] * math.log1p(max(f["predicted"], 0.0))
             + (1 - p["w_pred"]) * math.log1p(f["median3"])
@@ -205,6 +217,27 @@ def projection_ratio(f, drift, p):
     return total / f["need"]
 
 
+def breakout_probability(ratio, drift, p):
+    z = p["sel_a"] * math.log(max(ratio, 1e-9)) + p["sel_b"] + p["sel_c"] * drift * 30
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def choose_picks(scored, drift, p):
+    """List length maximizing the expected discounted ranking score."""
+    probs = [breakout_probability(ratio, drift, p) for ratio, _ in scored]
+    expected_breakouts = min(sum(probs), float(MAX_PICKS))
+    best_length, best_value, numerator = 0, 0.0, 0.0
+    for length in range(1, min(MAX_PICKS, len(scored)) + 1):
+        numerator += probs[length - 1] * RANK_WEIGHTS[length - 1]
+        denominator = WEIGHT_SUMS[max(length, int(round(expected_breakouts)))]
+        value = numerator / denominator if denominator else 0.0
+        if value > best_value:
+            best_value, best_length = value, length
+    while best_length > 0 and probs[best_length - 1] < p["sel_floor"]:
+        best_length -= 1
+    return [gid for _, gid in scored[:best_length]]
+
+
 def rank_snapshot(snapshot):
     games = snapshot.get("games", [])
     favr_sorted = sorted(g["favorites"] / max(g["visits"], 1) for g in games)
@@ -219,12 +252,7 @@ def rank_snapshot(snapshot):
         f = game_features(game, favr_sorted, sess_sorted)
         scored.append((projection_ratio(f, drift, p), f["id"]))
     scored.sort(key=lambda item: (-item[0], item[1]))
-
-    theta = p["theta"] * math.exp(-p["theta_drift"] * drift * 30)
-    strong = sum(1 for ratio, _ in scored if ratio > 1.0)
-    if strong >= p["fill_n"]:
-        theta = min(theta, p["theta_fill"])
-    return [gid for ratio, gid in scored if ratio > theta][:MAX_PICKS]
+    return choose_picks(scored, drift, p)
 
 
 def solve_one(input_path, output_path):
